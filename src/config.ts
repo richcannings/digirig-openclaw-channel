@@ -66,7 +66,7 @@ const DigirigSttSchema = z
     cliFallback: z
       .object({
         command: z.string().default("whisper"),
-        model: z.string().default("base"),
+        model: z.string().default("medium.en"),
       })
       .default({}),
   })

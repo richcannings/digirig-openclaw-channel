@@ -76,6 +76,17 @@ standalone `setup-stt-daemon.sh`.
 **Impact:** The biggest raw-latency win available. CUDA + float16 typically 3–10×
 faster than the current `openai-whisper`. Self-contained change once P1-1 is in
 place.
+**VRAM win (measured 2026-09-28 on Overlord, RTX 3060 12 GB):** `openai-whisper`
+`medium.en` holds **4.5 GB** of VRAM (Kokoro adds 0.6 GB). That leaves ~6.7 GB, so
+the local LLM spills to CPU: `gemma4:12b` (OpenClaw's model, 7.6 GB) ran 30% on
+CPU at 13.5 tok/s, and 14B models ran ~40% on CPU at ~9 tok/s. faster-whisper
+`medium.en` with `compute_type="int8_float16"` needs ~1 GB, which frees ~3.5 GB
+and lets `gemma4:12b` sit fully on the GPU. That also makes the offline LLM
+fallback (P2-5 / P2-6) run at full speed. The CTranslate2 weights are already cached
+(`~/.cache/huggingface/hub/models--Systran--faster-whisper-medium.en`).
+**Rollout:** Keep the same HTTP contract on `:18088`. Before switching the live
+service, compare transcripts from both backends on a set of recorded
+transmissions, especially noisy ones.
 **Status:** Plan in [claude-redesign.md](./claude-redesign.md) step 2.
 
 ### P1-3: Whisper hallucination filter (BUG-8)

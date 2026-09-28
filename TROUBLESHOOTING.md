@@ -101,14 +101,14 @@ npm run test:rx-meter
 
 | Hardware | Recommended Model | Typical Latency | Notes |
 | :--- | :--- | :--- | :--- |
-| **NVIDIA GPU (CUDA)** | `small.en` or `medium.en` | **~200ms – 500ms** | Tensor core FP16 acceleration |
-| **CPU / Jetson (Host CPU)** | `base.en` *(Default)* | **~800ms – 1.2s** | Fast and lightweight for real-time radio QSO |
+| **NVIDIA GPU (CUDA)** | `medium.en` *(Default)* | **~200ms – 500ms** | Tensor core FP16 acceleration |
+| **CPU / Jetson (Host CPU)** | `base.en` | **~800ms – 1.2s** | Fast and lightweight for real-time radio QSO |
 
 > **Model Quality vs Latency Note:**
-> By default, the service uses `base.en` to keep radio turnaround times under ~1.5 seconds. If the bot is having trouble hearing noisy, static-heavy, or distorted transmissions accurately, bump the model up to `medium.en` (or `small.en`).
+> By default, the service uses `medium.en`, which hears noisy, static-heavy, or distorted transmissions far more accurately than the smaller models. On a CPU-only host it can take several seconds per transmission; drop to `base.en` there to keep turnaround under ~1.5 seconds.
 >
-> To upgrade to `medium.en`:
-> 1. Edit `~/.config/systemd/user/whisper-daemon.service` and change `--model base.en` to `--model medium.en`.
+> To switch to `base.en`:
+> 1. Edit `~/.config/systemd/user/whisper-daemon.service` and change `--model medium.en` to `--model base.en`.
 > 2. Reload and restart:
 >    ```bash
 >    systemctl --user daemon-reload && systemctl --user restart whisper-daemon.service

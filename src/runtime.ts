@@ -789,7 +789,7 @@ async function transcribeWithLocalWhisper(params: {
   const { pcm16, sampleRate, log } = params;
   if (!pcm16?.length) return "";
   const cmd = (params.command || "whisper").trim();
-  const model = (params.model || "base").trim();
+  const model = (params.model || "medium.en").trim();
   const language = (params.language || "en").trim();
 
   const header = Buffer.alloc(44);

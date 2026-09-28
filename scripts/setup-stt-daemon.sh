@@ -16,13 +16,14 @@ fi
 echo "Ensuring static-ffmpeg is installed in venv..."
 "${VENV}/bin/pip" install -q static-ffmpeg || true
 
-# Determine optimal Whisper model based on CUDA availability
-MODEL="base.en"
+# medium.en is the default: it copes with noisy RF audio far better than base/small.
+# Override with STT_MODEL=base.en on CPU-only hosts where latency matters more.
+MODEL="${STT_MODEL:-medium.en}"
 if "${PYTHON_BIN}" -c "import torch; exit(0 if torch.cuda.is_available() else 1)" 2>/dev/null; then
-  MODEL="small.en"
   echo "CUDA GPU detected: using '${MODEL}' model with GPU acceleration."
 else
-  echo "CPU inference detected: using '${MODEL}' model (~1.0s latency)."
+  echo "CPU inference detected: using '${MODEL}' model."
+  echo "  medium.en is slow on CPU (several seconds per transmission); rerun with STT_MODEL=base.en for ~1.0s latency."
 fi
 
 mkdir -p "${SERVICE_DIR}"

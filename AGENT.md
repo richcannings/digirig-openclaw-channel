@@ -155,9 +155,8 @@ When helping an operator set up or debug this channel, follow this exact 5-step 
    - If energy rises to `0.01 – 0.20`, VAD threshold (`0.003`) is working properly.
 
 5. **Verify STT Inference Latency & Model Quality:**
-   - On CPU / Jetson: Default to `--model base.en` (~1.0s latency).
-   - On CUDA GPU: Use `--model small.en` with FP16 (~300ms latency).
-   - **Quality vs Latency Rule:** If the model has trouble hearing noisy/distorted radio audio accurately, bump the model up to `medium.en`.
+   - Default everywhere: `--model medium.en` (best accuracy on noisy RF audio; ~300–500ms on a CUDA GPU).
+   - On CPU / Jetson, if latency is too high, drop to `--model base.en` (~1.0s latency).
    - If Whisper throws `ffmpeg` missing errors, ensure `static-ffmpeg` is installed in the venv.
 
 ## Don't Do These Things

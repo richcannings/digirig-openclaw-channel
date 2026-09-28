@@ -24,10 +24,10 @@ Run the automated installer:
 npm install
 bash scripts/setup.sh
 ```
-- Installs local **Whisper STT** daemon (`whisper-daemon.service` on port `18088`, defaults to `base.en`).
+- Installs local **Whisper STT** daemon (`whisper-daemon.service` on port `18088`, defaults to `medium.en`).
 - Installs local **Piper TTS** daemon (`piper-daemon.service` on port `18090`).
 
-> 💡 **Note on STT Model Selection:** `base.en` is selected by default for rapid ~1.0s turnaround. If the model has trouble hearing or transcribing radio audio under noisy RF conditions, bump `--model` in `~/.config/systemd/user/whisper-daemon.service` to `medium.en`.
+> 💡 **Note on STT Model Selection:** `medium.en` is the default because it transcribes noisy RF audio far more accurately than the smaller models. On a CPU-only host it is slow; install with `STT_MODEL=base.en bash scripts/setup-stt-daemon.sh` for ~1.0s turnaround instead.
 
 ---
 
