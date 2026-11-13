@@ -206,6 +206,31 @@ export function formatRadioReply(text: string, maxWords = 300): string {
 }
 
 /**
+ * Split a reply into sentence-sized chunks for pipelined TTS: the first chunk
+ * is synthesized and keyed up while the rest synthesize behind it. Splits at
+ * sentence-ending punctuation; fragments shorter than `minChars` are merged
+ * into a neighbour so very short pieces ("Over.") don't become their own
+ * synthesis call with its own prosody and padding.
+ */
+export function splitTtsChunks(text: string, minChars = 20): string[] {
+  const sentences = text.trim().split(/(?<=[.!?])\s+/).filter(Boolean);
+  const chunks: string[] = [];
+  let pending = "";
+  for (const sentence of sentences) {
+    pending = pending ? `${pending} ${sentence}` : sentence;
+    if (pending.length >= minChars) {
+      chunks.push(pending);
+      pending = "";
+    }
+  }
+  if (pending) {
+    if (chunks.length) chunks[chunks.length - 1] += ` ${pending}`;
+    else chunks.push(pending);
+  }
+  return chunks;
+}
+
+/**
  * Gate for streaming dispatch: only speak a block if it's at least 8 words
  * OR ends with sentence-terminal punctuation. Prevents mid-thought chunks
  * from being sent to TTS.

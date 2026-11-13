@@ -91,6 +91,10 @@ const DigirigLlmSchema = z
   .object({
     model: z.string().optional(),
     offlineFallbackModel: z.string().optional(),
+    // Thinking level for radio turns (OpenClaw /think levels: off, minimal, low,
+    // medium, high, adaptive, ...). Thinking is the bulk of time-to-first-token,
+    // and a radio reply is short; "low" keeps enough for tool decisions.
+    thinking: z.string().default("low"),
   })
   .default({});
 

@@ -11,6 +11,7 @@ import {
   levenshtein,
   normalizeSttText,
   parseAliases,
+  splitTtsChunks,
 } from "./text-utils.js";
 
 describe("appendCallsign", () => {
@@ -366,5 +367,31 @@ describe("CALLSIGN_REGEX + CALLSIGN_PATTERN", () => {
     // so the fuzzy matcher gets a shot at correcting it.
     const matches = "hello WB60WP".match(CALLSIGN_PATTERN);
     expect(matches).toEqual(["WB60WP"]);
+  });
+});
+
+describe("splitTtsChunks", () => {
+  it("splits a reply at sentence boundaries", () => {
+    expect(
+      splitTtsChunks("Roger, Rich, loud and clear. Two plus two is four. Whiskey six Romeo Golf Charlie, standing by."),
+    ).toEqual(["Roger, Rich, loud and clear.", "Two plus two is four.", "Whiskey six Romeo Golf Charlie, standing by."]);
+  });
+
+  it("merges short sentences forward until the chunk is long enough", () => {
+    expect(splitTtsChunks("Roger. Copy that. The temperature is sixty one degrees.")).toEqual([
+      "Roger. Copy that. The temperature is sixty one degrees.",
+    ]);
+  });
+
+  it("folds a short trailing sentence into the previous chunk", () => {
+    expect(splitTtsChunks("You are five by nine, Rich. Over.")).toEqual(["You are five by nine, Rich. Over."]);
+  });
+
+  it("does not split decimals or text without terminal punctuation", () => {
+    expect(splitTtsChunks("Try 146.52 simplex")).toEqual(["Try 146.52 simplex"]);
+  });
+
+  it("always returns at least one chunk for non-empty text", () => {
+    expect(splitTtsChunks("Over.")).toEqual(["Over."]);
   });
 });

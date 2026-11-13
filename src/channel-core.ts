@@ -1,11 +1,16 @@
 import { createReplyPrefixOptions } from "openclaw/plugin-sdk/channel-reply-pipeline";
 
+// The ham-radio prompt rides in GroupSystemPrompt (OpenClaw's per-turn extra
+// system prompt) rather than in BodyForAgent: the body is persisted to the
+// session transcript, so a prompt there is re-sent once per past turn —
+// ~11 KB each — slowing every model call as the radio session grows.
 export function createRadioContextPayload(
   runtime: any,
   cfg: any,
   route: any,
   text: string,
-  radioPrompt: string,
+  systemPrompt: string,
+  signalReport: string,
 ) {
   const envelopeOptions = runtime.channel.reply.resolveEnvelopeFormatOptions(cfg);
   const body = runtime.channel.reply.formatAgentEnvelope({
@@ -21,7 +26,8 @@ export function createRadioContextPayload(
     Body: body,
     RawBody: text,
     CommandBody: text,
-    BodyForAgent: `${radioPrompt}\n\n${text}`,
+    BodyForAgent: `${text}${signalReport}`,
+    GroupSystemPrompt: systemPrompt,
     BodyForCommands: text,
     CommandSource: "channel",
     CommandTargetSessionKey: radioSessionKey,
@@ -67,8 +73,18 @@ export async function dispatchRadioReply(params: {
   ctxPayload: any;
   deliver: (payload: { text?: string }) => Promise<void>;
   log: any;
+  /** One-shot thinking level for this run (e.g. "low"); not persisted to the session. */
+  thinkingLevel?: string;
+  /** The model OpenClaw actually runs this turn on (after any fallback). */
+  onModelSelected?: (selected: { provider?: string; model?: string; thinkLevel?: string }) => void;
+  onToolStart?: (toolName: string | undefined) => void;
+  onDeliveryError?: (err: unknown) => void;
+  onAgentRunStarted?: () => void;
+  /** Called on every streamed text delta from the model (timing only). */
+  onPartialText?: () => void;
 }) {
-  const { runtime, cfg, route, ctxPayload, deliver, log } = params;
+  const { runtime, cfg, route, ctxPayload, deliver, log, thinkingLevel, onToolStart, onDeliveryError, onAgentRunStarted, onPartialText } = params;
+  const onRadioModelSelected = params.onModelSelected;
 
   // Clone config to apply LLM override for radio
   const radioCfg = JSON.parse(JSON.stringify(cfg));
@@ -108,15 +124,34 @@ export async function dispatchRadioReply(params: {
     dispatcherOptions: {
       ...prefixOptions,
       deliver,
-      onError: (err: unknown, info: { kind: string }) =>
-        log?.error?.(`[digirig] ${info.kind} reply failed: ${String(err)}`),
+      onError: (err: unknown, info: { kind: string }) => {
+        log?.error?.(`[digirig] ${info.kind} reply failed: ${String(err)}`);
+        onDeliveryError?.(err);
+      },
     },
     replyOptions: {
+      ...(thinkingLevel ? { thinkingLevelOverride: thinkingLevel } : {}),
       onModelSelected: (selected: any) => {
         log?.info?.(`[digirig] Model selected for reply: ${selected.provider}/${selected.model}`);
         if (onModelSelected) onModelSelected(selected);
+        onRadioModelSelected?.(selected);
       },
-      onAgentRunStart: (runId: string) => log?.info?.(`[digirig] agent run start: ${runId}`),
+      onAgentRunStart: (runId: string) => {
+        log?.info?.(`[digirig] agent run start: ${runId}`);
+        onAgentRunStarted?.();
+      },
+      // Observer-only callbacks return false ("nothing shown to the user"):
+      // any other result marks progress as visibly delivered, which OpenClaw
+      // uses to let a later run failure stay silent.
+      onToolStart: (payload: { name?: string }) => {
+        log?.info?.(`[digirig] tool start: ${payload?.name ?? "?"}`);
+        onToolStart?.(payload?.name);
+        return false;
+      },
+      onPartialReply: () => {
+        onPartialText?.();
+        return false;
+      },
       disableBlockStreaming: false,
     },
   });

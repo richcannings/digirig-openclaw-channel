@@ -118,7 +118,16 @@ function formatLogEntry(line) {
       if (entry.sender && entry.sessionId != null) {
         senderMap.set(entry.sessionId, entry.sender);
       }
-      return null;
+      // Unkey→PTT latency summary for turns we answered.
+      if (entry.unkeyToPttMs == null) return null;
+      const s = (ms) => (ms == null ? null : (ms / 1000).toFixed(1));
+      const parts = [
+        ['stt', entry.sttMs],
+        ['ai', entry.llmMs],
+        ['tts', entry.ttsMs],
+      ].filter(([, ms]) => ms != null).map(([label, ms]) => `${label} ${s(ms)}`);
+      const tone = entry.ackToneAtMs != null ? ` · tone @${s(entry.ackToneAtMs)}s` : '';
+      return `${timestamp} ${colors.dim}⏱️  unkey→TX ${s(entry.unkeyToPttMs)}s (${parts.join(' · ')})${tone}${colors.reset}`;
       
     } else if (entry.type === 'RX_START') {
       return `${timestamp} ${colors.dim}${colors.green}🎙️  Receiving...${colors.reset}`;

@@ -100,7 +100,29 @@ export async function playPcm(params: {
   pcm: Buffer;
   signal?: AbortSignal;
 }): Promise<void> {
-  const { device, sampleRate, channels, pcm, signal } = params;
+  const player = openPcmPlayer(params);
+  await player.write(params.pcm);
+  await player.end();
+}
+
+export type PcmPlayer = {
+  /** Queue PCM for gapless playback; resolves once aplay has accepted it. */
+  write: (pcm: Buffer) => Promise<void>;
+  /** Close the stream and wait for aplay to finish playing what was written. */
+  end: () => Promise<void>;
+};
+
+/**
+ * One aplay process fed incrementally, so audio can start before the whole
+ * reply is synthesized. Chunks written back to back play without a gap.
+ */
+export function openPcmPlayer(params: {
+  device: string;
+  sampleRate: number;
+  channels: number;
+  signal?: AbortSignal;
+}): PcmPlayer {
+  const { device, sampleRate, channels, signal } = params;
 
   if (signal?.aborted) {
     throw new Error("playPcm aborted before start");
@@ -129,10 +151,7 @@ export async function playPcm(params: {
     signal.addEventListener("abort", onAbort, { once: true });
   }
 
-  proc.stdin?.write(pcm);
-  proc.stdin?.end();
-
-  await new Promise<void>((resolve, reject) => {
+  const exited = new Promise<void>((resolve, reject) => {
     proc.on("error", reject);
     proc.on("exit", (code) => {
       if (signal) {
@@ -147,4 +166,38 @@ export async function playPcm(params: {
       }
     });
   });
+  // end() reports the exit; until then, don't surface it as unhandled.
+  exited.catch(() => {});
+  // Writing after aplay dies raises EPIPE on stdin; the exit handler reports it.
+  proc.stdin?.on("error", () => {});
+
+  return {
+    write: (pcm) =>
+      new Promise<void>((resolve, reject) => {
+        const stdin = proc.stdin;
+        if (!stdin || stdin.destroyed || !stdin.writable) {
+          reject(new Error("aplay is not accepting audio"));
+          return;
+        }
+        if (stdin.write(pcm)) {
+          resolve();
+          return;
+        }
+        // Backpressure: wait for drain, or fail if aplay goes away first.
+        const onDrain = () => {
+          stdin.off("close", onClose);
+          resolve();
+        };
+        const onClose = () => {
+          stdin.off("drain", onDrain);
+          reject(new Error("aplay closed its input"));
+        };
+        stdin.once("drain", onDrain);
+        stdin.once("close", onClose);
+      }),
+    end: async () => {
+      proc.stdin?.end();
+      await exited;
+    },
+  };
 }

@@ -31,5 +31,13 @@ ${nameHint}
   - 1: Unreadable.
 - **S (Signal, 1–9):** use the \`sUnitEstimate\` value from the [System Data] block directly.
 - After the RS summary you MAY add one short plain-language line if useful (e.g. "slight mic echo", "full quieting", "a bit of picket-fencing"), but keep the whole report under two sentences.
+
+# 8a. LATENCY REPORTS
+- When the operator asks for a latency report (or your response time or turnaround), a [Latency Report Data] block is appended to their message. It holds measured numbers from recent turns; use only those numbers, never estimate your own.
+- Lead with the average time from the operator unkeying to you keying up, in seconds with one decimal ("two point six seconds"). If the median differs from the average by more than a second, mention it.
+- Then walk through the components in pipeline order with their times, in plain words: end-of-speech detection, speech to text, agent setup, the model getting to its first words, the rest of the reply, text to speech, and transmit queue and channel wait. Lump components under two tenths of a second together as "the rest".
+- Close with the model and thinking level from the block, e.g. "running Gemini three point five Flash Lite, thinking low".
+- If the block says no turns were logged, say you don't have measurements yet.
+- Keep the whole report under about ninety words.
 `.trim();
 }

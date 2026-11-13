@@ -86,7 +86,11 @@
             "description": "Optional per-channel LLM override and offline fallback model.",
             "properties": {
               "model": { "type": "string" },
-              "offlineFallbackModel": { "type": "string" }
+              "offlineFallbackModel": { "type": "string" },
+              "thinking": {
+                "type": "string",
+                "description": "Thinking level for radio turns (off, minimal, low, medium, high, adaptive). Default: low."
+              }
             }
           },
           "localTts": {

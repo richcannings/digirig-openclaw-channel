@@ -22,9 +22,11 @@ To ensure zero-latency playback and avoid runtime resampling overhead, all audio
 *   **Format:** Uncompressed WAV (PCM)
 *   **Bit Depth:** 16-bit integer
 *   **Channels:** 1 (Mono)
-*   **Sample Rate:** Must match the configured `audio.sampleRate` (typically 16000 Hz or 48000 Hz for DigiRig).
+*   **Sample Rate:** Should match the configured `audio.sampleRate` (typically 16000 Hz or 48000 Hz for DigiRig).
 
-*Note: If custom assets are generated via OpenClaw's TTS engine, they should be exported to match these exact specifications using `ffmpeg` before deployment.*
+*Note: The loader converts other bit depths and sample rates to 16-bit at `audio.sampleRate` once, at load time (e.g. `ai.wav` ships as 8-bit 8 kHz), so there is still no per-playback resampling. Assets must be mono.*
+
+*Paths:* relative asset paths (the defaults, e.g. `./audio/ai.wav`) resolve against the plugin root, not the gateway's working directory. `~/` expands to the home directory. Load failures are logged as gateway warnings.
 
 ## 4. Memory Management (Eager Loading)
 To achieve the lowest possible latency (bypassing disk I/O when a timeout hits), the audio assets will be loaded directly into memory when the channel plugin boots.
@@ -45,8 +47,17 @@ type TxJob =
       done?: {...}; abortSignal?: AbortSignal };
 ```
 
-When the latency timer (`tones.timeoutMs`, default 2000 ms) fires without a voice
-response, the runtime `unshift`s a `raw` job to the front of the queue:
+The latency acknowledgment (`src/pipeline/latency-ack.ts`) sends at most one tone
+per turn, and only for calls addressed to the AI (in `proactive` mode it may
+legitimately stay silent on other traffic). It fires when either:
+
+*   `tones.timeoutMs` (default 2000 ms) has passed since the operator's
+    transmission ended with no reply yet, or
+*   a tool call starts (lookups are the reliably slow case),
+
+but never sooner than `tx.courtesyDelayMs` after the transmission ended, since
+raw TX skips the courtesy delay. It is cancelled once the reply starts speaking.
+When it fires, the runtime `unshift`s a `raw` job to the front of the queue:
 
 ```typescript
 txQueue.unshift({
@@ -57,7 +68,9 @@ txQueue.unshift({
 });
 ```
 
-On hard dispatch failure the same shape is used with `AudioAssets.get("error")`.
+On failure — the dispatch throws, or reply delivery errors — for a direct call
+that got no spoken reply, the same shape is queued with `AudioAssets.get("error")`.
+(A deliberate silent reply from the AI is not a failure and plays nothing.)
 
 ### TX Worker behavior for raw jobs (`executeRawTx`)
 1. Wait for the channel to clear (same anti-doubling as a text TX).

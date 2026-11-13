@@ -2,17 +2,26 @@ import { promises as fs, readFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import * as http from "node:http";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { type ChannelGatewayContext as ChannelGatewayStartContext } from "openclaw/plugin-sdk/channel-contract";
 import { createRadioContextPayload, dispatchRadioReply, radioSessionKeyFor, recordInboundSession } from "./channel-core.js";
 import { getDigirigRuntime } from "./state.js";
 import type { DigirigConfig } from "./config.js";
 import { AudioMonitor } from "./audio-monitor.js";
 import { PttController } from "./ptt.js";
-import { playPcm, synthesizeTts } from "./tts.js";
-import { buildHamRadioPrompt, formatSignalReport } from "./prompt/index.js";
+import { openPcmPlayer, playPcm, synthesizeTts, type TtsResult } from "./tts.js";
+import { buildHamRadioPrompt, containsPhoneticCallsign, formatSignalReport } from "./prompt/index.js";
 import { AsyncQueue } from "./pipeline/queue.js";
-import { AudioAssets } from "./pipeline/audio-assets.js";
+import { AudioAssets, resolveAssetPath } from "./pipeline/audio-assets.js";
+import { startLatencyAck, type LatencyAck } from "./pipeline/latency-ack.js";
+import { computeLatencyBreakdown, formatLatencyBreakdown } from "./runtime/latency.js";
+import {
+  formatLatencyReport,
+  isLatencyReportRequest,
+  parseLatencyMetrics,
+  summarizeLatency,
+} from "./runtime/latency-report.js";
 import {
   CALLSIGN_REGEX,
   appendCallsign,
@@ -22,10 +31,13 @@ import {
   isSpeakableStreamingReply,
   normalizeSttText,
   parseAliases,
+  splitTtsChunks,
 } from "./runtime/text-utils.js";
 
 export { appendCallsign };
 
+// Relative tone asset paths (e.g. "./audio/ai.wav") resolve against the plugin root.
+const PLUGIN_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const LOCAL_WHISPER_URL = "http://127.0.0.1:18088/transcribe";
 const LOCAL_WHISPER_TIMEOUT_MS = 30_000;
 const TX_API_PORT = 18089;
@@ -52,11 +64,18 @@ type AgentJob = {
   peakDb?: number;
   sttMs: number;
 };
+type TxHooks = {
+  onPttKeyed?: (atMs: number) => void;
+  onAudioStart?: (atMs: number) => void;
+  /** Synthesis window of the first TTS chunk (epoch ms) — what PTT waits on. */
+  onSynthesized?: (startAt: number, doneAt: number) => void;
+};
+
 type TxJob =
   | {
       kind: "text";
       text: string;
-      hooks?: { onPttKeyed?: (atMs: number) => void; onAudioStart?: (atMs: number) => void };
+      hooks?: TxHooks;
       done?: { resolve: () => void; reject: (err: unknown) => void };
       abortSignal?: AbortSignal;
     }
@@ -146,6 +165,8 @@ export async function createDigirigRuntime(config: DigirigConfig): Promise<Digir
   let lastRxDurationMs = 0;
   let lastIdTxAt = Date.now();
   let lastTxAt = 0;
+  // Model and thinking level of the most recent radio turn, for latency reports.
+  let lastModel: { model?: string; thinking?: string } = {};
 
   const logEvent = async (data: { type: string; [key: string]: any }) => {
     const ts = new Date().toISOString();
@@ -166,6 +187,27 @@ export async function createDigirigRuntime(config: DigirigConfig): Promise<Digir
     await fs.appendFile(logPath, JSON.stringify(entry) + "\n");
   };
 
+  // [Latency Report Data] block for a turn that asks for one: the last 10
+  // answered turns from the past 24 h of METRIC lines.
+  const buildLatencyReport = async (): Promise<string> => {
+    const now = Date.now();
+    const files = new Set([
+      join(logDir, `digirig-${getLocalDateStamp(new Date(now - 86_400_000))}.log`),
+      join(logDir, `digirig-${getLocalDateStamp(new Date(now))}.log`),
+      logPath,
+    ]);
+    const texts = await Promise.all([...files].map((f) => fs.readFile(f, "utf8").catch(() => "")));
+    const metrics = parseLatencyMetrics(texts.join("\n"))
+      .sort((a, b) => Date.parse(a.ts ?? "") - Date.parse(b.ts ?? ""));
+    const latestLogged = [...metrics].reverse().find((m) => m.model);
+    const current = {
+      model: lastModel.model ?? latestLogged?.model,
+      thinking: lastModel.thinking ?? latestLogged?.thinking ?? config.llm.thinking,
+    };
+    const summary = summarizeLatency(metrics, { maxTurns: 10, sinceMs: now - 86_400_000, ...current });
+    return formatLatencyReport(summary, current);
+  };
+
   const logTranscript = async (speaker: "RX" | "TX", text: string, sessionId?: number, extraProps?: Record<string, any>) => {
     if (!text.trim()) return;
     await logEvent({ type: speaker, text: text.trim(), sessionId, ...(extraProps || {}) });
@@ -180,7 +222,7 @@ export async function createDigirigRuntime(config: DigirigConfig): Promise<Digir
 
   const speak = async (
     text: string,
-    hooks?: { onPttKeyed?: (atMs: number) => void; onAudioStart?: (atMs: number) => void },
+    hooks?: TxHooks,
   ) => {
     const trimmed = text.trim();
     if (!trimmed) return;
@@ -189,13 +231,27 @@ export async function createDigirigRuntime(config: DigirigConfig): Promise<Digir
 
   const executeTextTx = async (
     text: string,
-    hooks?: { onPttKeyed?: (atMs: number) => void; onAudioStart?: (atMs: number) => void },
+    hooks?: TxHooks,
     abortSignal?: AbortSignal,
   ) => {
-    const tts = await synthesizeTts(runtime, text, config);
-    const bytesPerMs = tts.sampleRate * 2 / 1000;
-    const audioMs = bytesPerMs > 0 ? Math.ceil(tts.audioBuffer.length / bytesPerMs) : 0;
-    const muteMs = Math.max(0, config.ptt.leadMs + config.ptt.tailMs + audioMs + 500);
+    // Pipelined TTS: synthesize sentence chunks in order, each request starting
+    // when the previous one finishes (the local daemons serialize anyway). We
+    // key up once the first chunk is ready; later chunks synthesize while the
+    // earlier ones play, so time-to-PTT is one sentence of synthesis rather
+    // than the whole reply. Synthesis also overlaps the channel checks below.
+    const ttsStartAt = Date.now();
+    const synthesized: Promise<TtsResult>[] = [];
+    let previous: Promise<unknown> = Promise.resolve();
+    for (const chunk of splitTtsChunks(text)) {
+      const next = previous.then(() => synthesizeTts(runtime, chunk, config));
+      // Awaited in order below; if the TX is abandoned first, don't let a
+      // later chunk's failure surface as an unhandled rejection.
+      next.catch(() => {});
+      synthesized.push(next);
+      previous = next;
+    }
+    const first = await synthesized[0];
+    hooks?.onSynthesized?.(ttsStartAt, Date.now());
     const txAbortController = new AbortController();
     
     // Wire up parent abort signal to the inner one
@@ -239,7 +295,9 @@ export async function createDigirigRuntime(config: DigirigConfig): Promise<Digir
           continue;
         }
 
-        audioMonitor.muteFor(muteMs);
+        // Total audio length isn't known until every chunk is synthesized, so
+        // mute for the longest possible TX and trim to POST_TX_MUTE_MS after.
+        audioMonitor.muteFor(config.ptt.leadMs + config.tx.maxTxMs + config.ptt.tailMs);
         await ptt.open();
         await ptt.setTx(true);
         hooks?.onPttKeyed?.(Date.now());
@@ -247,16 +305,27 @@ export async function createDigirigRuntime(config: DigirigConfig): Promise<Digir
 
         try {
           hooks?.onAudioStart?.(Date.now());
-          await playPcm({
+          const player = openPcmPlayer({
             device: config.audio.outputDevice,
-            sampleRate: tts.sampleRate,
+            sampleRate: first.sampleRate,
             channels: 1,
-            pcm: tts.audioBuffer,
             signal: txAbortController.signal,
           });
+          try {
+            for (const pending of synthesized) {
+              const tts = await pending;
+              if (tts.sampleRate !== first.sampleRate) {
+                throw new Error(`TTS sample rate changed mid-reply (${first.sampleRate} → ${tts.sampleRate})`);
+              }
+              await player.write(tts.audioBuffer);
+            }
+          } finally {
+            await player.end();
+          }
         } finally {
           if (config.ptt.tailMs > 0) await delay(config.ptt.tailMs);
           await ptt.setTx(false);
+          audioMonitor.clearMute();
           audioMonitor.muteFor(POST_TX_MUTE_MS);
         }
 
@@ -264,7 +333,12 @@ export async function createDigirigRuntime(config: DigirigConfig): Promise<Digir
         lastTxAt = Date.now();
         const cleanText = text.toUpperCase().replace(/[^A-Z0-9]/g, "");
         const cleanCall = config.tx.callsign.toUpperCase().replace(/[^A-Z0-9]/g, "");
-        if (cleanText.includes(cleanCall)) lastIdTxAt = Date.now();
+        // The prompt has the LLM sign off phonetically; that counts as an ID too,
+        // otherwise the 10-minute timer sends a redundant ID that can land
+        // right in front of a reply.
+        if (cleanText.includes(cleanCall) || containsPhoneticCallsign(text, config.tx.callsign)) {
+          lastIdTxAt = Date.now();
+        }
         transmitted = true;
         break;
       }
@@ -338,12 +412,16 @@ export async function createDigirigRuntime(config: DigirigConfig): Promise<Digir
     logger = ctx.log ?? null;
     runLoopAbort = new AbortController();
 
-    if (config.tones?.enabled) {
+    if (config.tones.enabled) {
       const sr = config.audio.sampleRate;
-      const { standby, error, beep } = config.tones.assets || {};
-      if (standby) await AudioAssets.eagerLoad("standby", standby, sr);
-      if (error) await AudioAssets.eagerLoad("error", error, sr);
-      if (beep) await AudioAssets.eagerLoad("beep", beep, sr);
+      const warn = (msg: string) => logger?.warn?.(msg);
+      for (const [key, path] of Object.entries(config.tones.assets)) {
+        if (!path) continue;
+        const resolved = resolveAssetPath(path, PLUGIN_ROOT);
+        if (await AudioAssets.eagerLoad(key, resolved, sr, warn)) {
+          logger?.info?.(`[digirig] Loaded tone '${key}' from ${resolved}`);
+        }
+      }
     }
 
     const updateStatus = (patch: Partial<{
@@ -425,6 +503,23 @@ export async function createDigirigRuntime(config: DigirigConfig): Promise<Digir
         const job = await agentQueue.pop();
         if (!job || runLoopAbort?.signal.aborted) break;
 
+        // Captured at pickup, before the dispatch awaits: a later transmission
+        // would overwrite lastRxEndAt.
+        const rxEndAt = lastRxEndAt;
+        const rxSilenceMs = lastRxSilenceMs;
+        const rxDurationMs = lastRxDurationMs;
+        let directCall = false;
+        let didSpeak = false;
+        let ack: LatencyAck | null = null;
+        // Audible failure notice, only for calls addressed to us that got no reply.
+        const sendErrorTone = (reason: string) => {
+          if (!directCall || didSpeak || !config.tones.enabled) return;
+          const errorPcm = AudioAssets.get("error");
+          if (!errorPcm) return;
+          ctx.log?.info?.(`[digirig] ${reason}; sending error tone`);
+          txQueue.push({ kind: "raw", pcm: errorPcm, sampleRate: config.audio.sampleRate, label: "error" });
+        };
+
         try {
           const cfg = runtime.config.current();
           const routeStartAt = Date.now();
@@ -439,50 +534,71 @@ export async function createDigirigRuntime(config: DigirigConfig): Promise<Digir
           const policy = config.tx.policy ?? "direct-only";
           const aliasList = parseAliases(config.tx.aliases);
           const direct = isDirectCall(job.text, config.tx.callsign, aliasList);
+          directCall = direct;
           ctx.log?.info?.(
             `[digirig] routing: direct=${direct} policy=${policy} aliases=${aliasList.join(",")} routeSession=${route.sessionKey ?? "?"}`
           );
           if (policy === "direct-only" && !direct) continue;
 
-          const radioPrompt = `${hamRadioPrompt}\n${formatSignalReport(job.rmsDb, job.peakDb)}`;
-          const ctxPayload = createRadioContextPayload(runtime, cfg, route, job.text, radioPrompt);
+          const latencyReport = isLatencyReportRequest(job.text) ? await buildLatencyReport() : "";
+          const ctxPayload = createRadioContextPayload(
+            runtime, cfg, route, job.text, hamRadioPrompt, formatSignalReport(job.rmsDb, job.peakDb) + latencyReport,
+          );
 
           await recordInboundSession(runtime, cfg, route, ctxPayload, ctx.log);
 
           const dispatchStartAt = Date.now();
           let firstPttAt = 0;
+          // Latency checkpoints (epoch ms); see runtime/latency.ts.
+          let agentRunAt: number | undefined;
+          let firstTextAt: number | undefined;
+          let replyReadyAt: number | undefined;
+          let ttsStartAt: number | undefined;
+          let ttsDoneAt: number | undefined;
+          let ackToneAt: number | undefined;
           let speakMs = 0;
-          let didSpeak = false;
           let detectedSender: string | null = null;
+          let turnModel: { model?: string; thinking?: string } = {};
 
           ctx.log?.info?.(`[digirig] dispatch reply start session=${job.sessionId}`);
           
-          // Latency ack: if the LLM doesn't deliver text within tones.timeoutMs, inject a
-          // short "standby" tone at the front of the TX queue so operators hear an ack
-          // instead of dead air. The timer is cancelled as soon as `didSpeak` flips true.
-          let tonesTimer: NodeJS.Timeout | null = null;
-          if (config.tones?.enabled) {
-            tonesTimer = setTimeout(() => {
-              tonesTimer = null;
-              if (didSpeak) return;
-              const standbyPcm = AudioAssets.get("standby") || AudioAssets.get("beep");
-              if (!standbyPcm) return;
-              ctx.log?.info?.(`[digirig] Latency timeout hit, injecting standby tone...`);
-              txQueue.unshift({
-                kind: "raw",
-                pcm: standbyPcm,
-                sampleRate: config.audio.sampleRate,
-                label: "standby",
-              });
-            }, config.tones.timeoutMs);
+          // Latency ack: one short tone if the reply is slow (see latency-ack.ts).
+          // Direct calls only — in proactive mode the AI may legitimately stay
+          // silent on traffic not addressed to it, and a tone there is noise.
+          const ackPcm = AudioAssets.get("standby") || AudioAssets.get("beep");
+          if (config.tones.enabled && direct && ackPcm) {
+            ack = startLatencyAck({
+              timeoutMs: config.tones.timeoutMs,
+              minDelayMs: config.tx.courtesyDelayMs,
+              rxEndAt: rxEndAt || Date.now(),
+              fire: () => {
+                if (didSpeak) return;
+                ackToneAt = Date.now();
+                ctx.log?.info?.(`[digirig] Latency ack: no reply yet ${rxEndAt ? Date.now() - rxEndAt : "?"}ms after RX end, sending standby tone`);
+                txQueue.unshift({ kind: "raw", pcm: ackPcm, sampleRate: config.audio.sampleRate, label: "standby" });
+              },
+            });
           }
 
+          let deliveryFailed = false;
           const dispatchResult = await dispatchRadioReply({
             runtime,
             cfg,
             route,
             ctxPayload,
             log: ctx.log,
+            thinkingLevel: config.llm.thinking,
+            onModelSelected: (selected) => {
+              turnModel = {
+                model: selected.provider && selected.model ? `${selected.provider}/${selected.model}` : selected.model,
+                thinking: selected.thinkLevel ?? config.llm.thinking,
+              };
+              lastModel = turnModel;
+            },
+            onToolStart: () => ack?.toolStarted(),
+            onDeliveryError: () => { deliveryFailed = true; },
+            onAgentRunStarted: () => { agentRunAt ??= Date.now(); },
+            onPartialText: () => { firstTextAt ??= Date.now(); },
             deliver: async (payload) => {
               if (!payload.text) return;
               if (ctxPayload.OriginatingChannel !== "digirig" || ctxPayload.SessionKey !== radioSessionKeyFor(route.agentId)) return;
@@ -507,55 +623,75 @@ export async function createDigirigRuntime(config: DigirigConfig): Promise<Digir
                 txText = appendCallsign(shortReply, config.tx.callsign);
               }
               ctx.log?.info?.(`[digirig] reply deliver: ${txText}`);
+              replyReadyAt = Date.now();
               didSpeak = true;
-              if (tonesTimer) {
-                clearTimeout(tonesTimer);
-                tonesTimer = null;
-              }
+              ack?.cancel();
 
               const speakStartAt = Date.now();
-              await speak(txText, { onPttKeyed: (atMs) => { if (!firstPttAt) firstPttAt = atMs; } });
+              await speak(txText, {
+                onPttKeyed: (atMs) => { if (!firstPttAt) firstPttAt = atMs; },
+                onSynthesized: (startAt, doneAt) => { ttsStartAt ??= startAt; ttsDoneAt ??= doneAt; },
+              });
               speakMs = Date.now() - speakStartAt;
             },
           });
           const dispatchEndAt = Date.now();
-          if (tonesTimer) clearTimeout(tonesTimer);
-
-          if (config.tones?.enabled && (!dispatchResult || dispatchResult.finalText === undefined)) {
-            const errorPcm = AudioAssets.get("error");
-            if (errorPcm) {
-              ctx.log?.info?.(`[digirig] Dispatch failed, playing error tone...`);
-              txQueue.unshift({
-                kind: "raw",
-                pcm: errorPcm,
-                sampleRate: config.audio.sampleRate,
-                label: "error",
-              });
-            }
-          }
+          ack?.cancel();
+          if (deliveryFailed) sendErrorTone("Reply delivery failed");
 
           const counts = dispatchResult?.counts ?? {};
 
-          ctx.log?.info?.(`[digirig] dispatch result counts=${JSON.stringify(counts)} finalLen=${dispatchResult?.finalText?.length ?? 0}`);
-          const rxEndAt = lastRxEndAt;
+          ctx.log?.info?.(`[digirig] dispatch result counts=${JSON.stringify(counts)}`);
           const responseTimeMs = firstPttAt && rxEndAt ? Math.max(0, firstPttAt - rxEndAt) : null;
+          const ms = (from?: number, to?: number) => (from != null && to != null ? Math.max(0, to - from) : null);
+          const latency = rxEndAt
+            ? computeLatencyBreakdown({
+                rxEndAt,
+                rxSilenceMs,
+                sttMs: job.sttMs,
+                dispatchAt: dispatchStartAt,
+                agentRunAt,
+                firstTextAt,
+                replyReadyAt,
+                ttsStartAt,
+                ttsDoneAt,
+                pttAt: firstPttAt || undefined,
+                ackToneAt,
+              })
+            : null;
           const timing = {
-            rxDurationMs: lastRxDurationMs || null,
-            rxSilenceMs: lastRxSilenceMs || null,
+            rxDurationMs: rxDurationMs || null,
+            rxSilenceMs: rxSilenceMs || null,
             sttMs: job.sttMs,
             routeMs: routeEndAt - routeStartAt,
             dispatchMs: dispatchEndAt - dispatchStartAt,
             responseTimeMs,
             speakMs: speakMs || null,
             totalRxToDoneMs: rxEndAt ? dispatchEndAt - rxEndAt : null,
+            // Operator unkey → our PTT (responseTimeMs + trailing-silence detection).
+            unkeyToPttMs: latency?.totalMs ?? null,
+            agentStartMs: ms(dispatchStartAt, agentRunAt),
+            // Agent run start → first streamed text: includes thinking and tool calls.
+            firstTextMs: ms(agentRunAt, firstTextAt),
+            llmMs: ms(agentRunAt, replyReadyAt),
+            txQueueMs: ms(replyReadyAt, ttsStartAt),
+            ttsMs: ms(ttsStartAt, ttsDoneAt),
+            keyWaitMs: firstPttAt ? ms(ttsDoneAt, firstPttAt) : null,
+            ackToneAtMs: latency?.ackToneAtMs ?? null,
           };
           ctx.log?.info?.(`[digirig] dispatch reply complete (counts=${JSON.stringify(counts)} timing=${JSON.stringify(timing)})`);
-          await logEvent({ type: "METRIC", sessionId: job.sessionId, sender: detectedSender || undefined, ...timing });
+          if (latency && (directCall || firstPttAt)) {
+            ctx.log?.info?.(`[digirig] latency: ${formatLatencyBreakdown(latency)}`);
+          }
+          await logEvent({ type: "METRIC", sessionId: job.sessionId, sender: detectedSender || undefined, ...timing, ...turnModel });
           if (detectedSender) {
             await logEvent({ type: "RX_SENDER", sessionId: job.sessionId, sender: detectedSender, text: job.text.trim() });
           }
         } catch (err) {
           ctx.log?.error?.(`[digirig] agent worker error: ${String(err)}`);
+          sendErrorTone("Agent dispatch failed");
+        } finally {
+          ack?.cancel();
         }
       }
     };
