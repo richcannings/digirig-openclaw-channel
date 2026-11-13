@@ -37,7 +37,8 @@ const testMessage = customText || `${callsign.replace("/AI", "")}, this is ${ali
 console.log(`\n📡 Transmitting Test Voice Beacon via DigiRig...`);
 console.log(`   Message: "${testMessage}"\n`);
 
-const postData = JSON.stringify({ text: testMessage });
+// /tx/text speaks the raw request body, so send plain text (not JSON).
+const postData = testMessage;
 const req = http.request(
   {
     hostname: "127.0.0.1",
@@ -45,7 +46,7 @@ const req = http.request(
     path: "/tx/text",
     method: "POST",
     headers: {
-      "Content-Type": "application/json",
+      "Content-Type": "text/plain; charset=utf-8",
       "Content-Length": Buffer.byteLength(postData),
     },
     timeout: 30000,
