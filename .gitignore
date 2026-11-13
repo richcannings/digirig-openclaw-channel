@@ -17,3 +17,7 @@ piper/
 # Ad-hoc scratch files people create while debugging.
 test-*.wav
 audio/test_*.wav
+
+# Python bytecode from the TTS/STT daemon scripts
+__pycache__/
+*.pyc
