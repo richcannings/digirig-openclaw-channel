@@ -5,9 +5,11 @@ Simple HTTP server on 127.0.0.1:18091. Exposes the same contract as the Piper
 daemon (scripts/piper-daemon.py) so the digirig plugin can switch engines with
 a config flag.
 
-Uses `kokoro-onnx` on CPU or GPU (ONNX Runtime picks automatically based on
-which provider is available). ~330 MB model + ~25 MB voice file, ~200 ms
-per sentence on CPU.
+Uses `kokoro-onnx` on CUDA when `onnxruntime-gpu` is installed and the GPU is
+usable, otherwise CPU (override with --device). The daemon builds the ONNX
+session itself: kokoro-onnx's own GPU detection never matches, so Kokoro()
+alone always runs on CPU. ~330 MB model + ~25 MB voice file. On an RTX 3060 a
+~23 s reply synthesizes in ~0.5 s on CUDA vs ~3 s on CPU.
 
 Contract:
     POST /tts
@@ -28,6 +30,7 @@ import threading
 import numpy as np
 
 try:
+    import onnxruntime as rt
     from kokoro_onnx import Kokoro
 except ImportError:
     sys.stderr.write("[kokoro] kokoro-onnx not installed. Run scripts/setup-kokoro-daemon.sh first.\n")
@@ -115,6 +118,25 @@ def _synthesize(text: str, voice: str, speed: float) -> bytes:
     return int16.tobytes()
 
 
+def _load_model(model_path: str, voices_path: str, device: str):
+    available = rt.get_available_providers()
+    use_cuda = device != "cpu" and "CUDAExecutionProvider" in available
+    if device == "cuda" and not use_cuda:
+        print("[kokoro] WARNING: --device cuda requested but CUDAExecutionProvider is unavailable "
+              "(install onnxruntime-gpu[cuda,cudnn]); falling back to CPU", flush=True)
+    if use_cuda and hasattr(rt, "preload_dlls"):
+        # Load the CUDA/cuDNN libraries shipped as pip packages (onnxruntime-gpu[cuda,cudnn]).
+        rt.preload_dlls()
+    providers = ["CUDAExecutionProvider", "CPUExecutionProvider"] if use_cuda else ["CPUExecutionProvider"]
+    opts = rt.SessionOptions()
+    opts.log_severity_level = 3  # hide ORT's routine graph-optimization warnings
+    session = rt.InferenceSession(model_path, sess_options=opts, providers=providers)
+    model = Kokoro.from_session(session, voices_path)
+    # Warm up so the first real request doesn't pay CUDA kernel/graph init.
+    model.create("Ready.", voice=DEFAULT_VOICE, speed=DEFAULT_SPEED, lang=DEFAULT_LANG)
+    return model, session.get_providers()[0]
+
+
 def main():
     parser = argparse.ArgumentParser(description="Kokoro-82M TTS HTTP daemon")
     parser.add_argument("--bind", default=DEFAULT_BIND)
@@ -131,6 +153,8 @@ def main():
                         help=f"default voice (e.g. af_sarah, am_michael); override per-request with body voice field")
     parser.add_argument("--speed", type=float, default=DEFAULT_SPEED,
                         help="default speech speed (1.0 = normal, 1.25 = 25%% faster)")
+    parser.add_argument("--device", choices=["auto", "cuda", "cpu"], default="auto",
+                        help="inference device (auto = CUDA if available, else CPU)")
     args = parser.parse_args()
 
     if not os.path.isfile(args.model_path):
@@ -143,7 +167,8 @@ def main():
         sys.exit(1)
 
     print(f"[kokoro] loading model {os.path.basename(args.model_path)}...", flush=True)
-    server_state["model"] = Kokoro(args.model_path, args.voices_path)
+    server_state["model"], provider = _load_model(args.model_path, args.voices_path, args.device)
+    print(f"[kokoro] model loaded on {provider}", flush=True)
     server_state["default_voice"] = args.voice
     server_state["default_speed"] = args.speed
 

@@ -31,6 +31,16 @@ echo "[kokoro-setup] ensuring kokoro-onnx is installed"
 # Python; the package is compatible with numpy 2.x.
 "${PIP}" install -q "kokoro-onnx>=0.4.7"
 
+# With an NVIDIA GPU, swap in the CUDA build of onnxruntime (~5x faster
+# synthesis). The [cuda,cudnn] extras ship the CUDA libraries as pip packages;
+# the daemon picks CUDA automatically and falls back to CPU if it can't use it.
+if command -v nvidia-smi >/dev/null 2>&1 && ! "${PY}" -c "import onnxruntime as rt; exit(0 if 'CUDAExecutionProvider' in rt.get_available_providers() else 1)" 2>/dev/null; then
+  echo "[kokoro-setup] NVIDIA GPU detected: installing onnxruntime-gpu"
+  ORT_VERSION="$("${PY}" -c 'import onnxruntime; print(onnxruntime.__version__)')"
+  "${PIP}" uninstall -y -q onnxruntime
+  "${PIP}" install -q "onnxruntime-gpu[cuda,cudnn]==${ORT_VERSION}"
+fi
+
 # 2) Model + voices
 RELEASE_URL="https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0"
 
