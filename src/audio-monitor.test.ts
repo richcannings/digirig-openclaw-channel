@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { AudioMonitor, type AudioMonitorConfig, computeRms } from "./audio-monitor.js";
+import { AudioMonitor, type AudioMonitorConfig, DcBlocker, computeRms } from "./audio-monitor.js";
 
 // ─── helpers: build synthetic PCM frames at a known RMS ────────────────────
 //
@@ -12,11 +12,12 @@ const FRAME_MS = 20;
 const FRAME_BYTES = (SAMPLE_RATE * 2 * FRAME_MS) / 1000; // 16 kHz * 2 bytes * 20 ms = 640
 
 function frameAtRms(rms: number): Buffer {
-  // For a constant-valued PCM16 frame, RMS = |value| / 32768. Pick the sample
-  // value that yields the target RMS.
-  const value = Math.min(32767, Math.max(-32768, Math.round(rms * 32768)));
+  // A ±value square wave has RMS = |value| / 32768. 2 kHz (sign flips every 4
+  // samples) so the monitor's 100 Hz DC blocker passes it essentially unchanged;
+  // a constant-valued frame would be pure DC and filter to zero.
+  const value = Math.min(32767, Math.round(rms * 32768));
   const buf = Buffer.alloc(FRAME_BYTES);
-  for (let i = 0; i < FRAME_BYTES; i += 2) buf.writeInt16LE(value, i);
+  for (let i = 0; i < FRAME_BYTES / 2; i++) buf.writeInt16LE(Math.floor(i / 4) % 2 ? -value : value, i * 2);
   return buf;
 }
 
@@ -211,8 +212,36 @@ describe("AudioMonitor public helpers", () => {
   it("getLastEnergy() returns the RMS of the last frame", () => {
     const m = makeMonitor();
     feed(m, framesAtRms(0.25, 1));
-    // Constant-sample RMS is exactly |value|/32768 — we round, so allow a tiny delta.
-    expect(m.getLastEnergy()).toBeCloseTo(0.25, 3);
+    // The DC blocker passes a 2 kHz square wave with ~2% gain.
+    expect(m.getLastEnergy()).toBeGreaterThan(0.24);
+    expect(m.getLastEnergy()).toBeLessThan(0.26);
+  });
+
+  it("ignores a decaying DC offset after the squelch closes", () => {
+    // Speech, then the radio's audio out steps to a DC offset that decays with
+    // τ ≈ 0.3 s (as measured on a UV-5R + DigiRig). Raw RMS stays above
+    // carrierSenseThreshold for ~1.5 s; the AC energy is near zero at once.
+    const m = makeMonitor({ maxRecordMs: 10_000 });
+    const ev = captureEvents(m);
+    feed(m, framesAtRms(0.3, 20));
+    const decay: Buffer[] = [];
+    for (let f = 0; f < 75; f++) {
+      const buf = Buffer.alloc(FRAME_BYTES);
+      for (let i = 0; i < FRAME_BYTES / 2; i++) {
+        const t = (f * FRAME_BYTES / 2 + i) / SAMPLE_RATE;
+        buf.writeInt16LE(Math.round(0.17 * Math.exp(-t / 0.3) * 32768), i * 2);
+      }
+      decay.push(buf);
+    }
+    for (const [i, frame] of decay.entries()) {
+      feed(m, frame);
+      if (ev.end.length) {
+        // maxSilenceMs is 5 frames; allow a couple more for the step transient.
+        expect(i).toBeLessThan(8);
+        return;
+      }
+    }
+    throw new Error("recording never ended during the DC decay");
   });
 
   it("muteFor(0) is a no-op (does not mute)", () => {
@@ -230,5 +259,27 @@ describe("AudioMonitor public helpers", () => {
     m.clearMute();
     feed(m, framesAtRms(0.3, 1));
     expect(ev.start.length).toBe(1);
+  });
+});
+
+describe("DcBlocker", () => {
+  it("removes a constant DC offset", () => {
+    const b = new DcBlocker(SAMPLE_RATE, 100);
+    const dc = Buffer.alloc(FRAME_BYTES);
+    for (let i = 0; i < FRAME_BYTES; i += 2) dc.writeInt16LE(8000, i);
+    for (let k = 0; k < 10; k++) b.rms(dc); // let the step transient settle
+    expect(b.rms(dc)).toBeLessThan(0.001);
+  });
+
+  it("passes voice-band audio at roughly unity gain", () => {
+    const b = new DcBlocker(SAMPLE_RATE, 100);
+    const tone = Buffer.alloc(FRAME_BYTES);
+    const amp = 0.2;
+    for (let i = 0; i < FRAME_BYTES / 2; i++) {
+      // 1 kHz sine: 20 whole cycles per 20 ms frame, so frames are continuous.
+      tone.writeInt16LE(Math.round(amp * Math.sin((2 * Math.PI * 1000 * i) / SAMPLE_RATE) * 32768), i * 2);
+    }
+    b.rms(tone);
+    expect(b.rms(tone)).toBeCloseTo(amp / Math.SQRT2, 2);
   });
 });

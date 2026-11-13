@@ -30,8 +30,17 @@ export type AudioUtterance = {
   peakDb: number;
 };
 
+// High-pass cutoff for the energy measurement. Voice on an FM radio's audio out
+// sits well above this; what it removes is the DC offset the radio's audio
+// stage steps to when the squelch opens or closes. That offset decays over
+// ~1.5 s and, left in, keeps frame RMS above carrierSenseThreshold long after
+// the operator unkeys — measured on a UV-5R + DigiRig at ~1.8 s of extra
+// end-of-speech detection delay.
+const ENERGY_HIGHPASS_HZ = 100;
+
 export class AudioMonitor extends EventEmitter {
   private config: AudioMonitorConfig;
+  private dcBlocker: DcBlocker;
   private proc: ReturnType<typeof spawn> | null = null;
   private stopped = false;
   private recording = false;
@@ -55,6 +64,7 @@ export class AudioMonitor extends EventEmitter {
   constructor(config: AudioMonitorConfig) {
     super();
     this.config = config;
+    this.dcBlocker = new DcBlocker(config.sampleRate, ENERGY_HIGHPASS_HZ);
     const frameMs = Math.max(5, config.frameMs);
     this.preRollMaxFrames = Math.ceil(config.preRollMs / frameMs);
   }
@@ -144,7 +154,8 @@ export class AudioMonitor extends EventEmitter {
 
     for (let offset = 0; offset + frameBytes <= chunk.length; offset += frameBytes) {
       const frame = chunk.subarray(offset, offset + frameBytes);
-      const energy = computeRms(frame);
+      // Thresholds compare against AC energy; the utterance keeps the raw frame.
+      const energy = this.dcBlocker.rms(frame);
       this.lastFrameEnergy = energy;
       this.emit("energy", energy);
       if (this.config.energyLogIntervalMs > 0) {
@@ -365,6 +376,35 @@ export class AudioMonitor extends EventEmitter {
     this.clearStallTimer();
     this.clearEnergyLogTimer();
     this.start();
+  }
+}
+
+/**
+ * One-pole DC-blocking high-pass filter (y[n] = x[n] - x[n-1] + R·y[n-1]) that
+ * reports the RMS of each filtered PCM16 frame. Keeps state across frames so
+ * frame boundaries don't add clicks.
+ */
+export class DcBlocker {
+  private readonly r: number;
+  private prevIn = 0;
+  private prevOut = 0;
+
+  constructor(sampleRate: number, cutoffHz: number) {
+    this.r = Math.exp((-2 * Math.PI * cutoffHz) / sampleRate);
+  }
+
+  rms(frame: Buffer): number {
+    const samples = Math.floor(frame.length / 2);
+    if (samples === 0) return 0;
+    let sum = 0;
+    for (let i = 0; i < samples; i++) {
+      const x = frame.readInt16LE(i * 2) / 32768;
+      const y = x - this.prevIn + this.r * this.prevOut;
+      this.prevIn = x;
+      this.prevOut = y;
+      sum += y * y;
+    }
+    return Math.sqrt(sum / samples);
   }
 }
 
