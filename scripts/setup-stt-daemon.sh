@@ -24,6 +24,15 @@ if "${PYTHON_BIN}" -c "import torch; exit(0 if torch.cuda.is_available() else 1)
 else
   echo "CPU inference detected: using '${MODEL}' model."
   echo "  medium.en is slow on CPU (several seconds per transmission); rerun with STT_MODEL=base.en for ~1.0s latency."
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    # Usually a PyTorch wheel built for a newer CUDA than the driver supports;
+    # torch then silently falls back to CPU (~5x slower STT).
+    echo "WARNING: an NVIDIA GPU is present but torch cannot use CUDA."
+    echo "  Driver: $(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -1)"
+    echo "  Check:  ${PYTHON_BIN} -c 'import torch; torch.cuda.is_available()'"
+    echo "  Fix:    reinstall torch for a CUDA version your driver supports, e.g."
+    echo "          ${VENV}/bin/pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cu121"
+  fi
 fi
 
 mkdir -p "${SERVICE_DIR}"

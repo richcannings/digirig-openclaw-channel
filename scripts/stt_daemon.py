@@ -64,7 +64,7 @@ if __name__ == '__main__':
     import whisper
     print(f"Loading Whisper model '{args.model}' into VRAM. This will take a moment...")
     model = whisper.load_model(args.model)
-    print(f"Model '{args.model}' loaded successfully.")
+    print(f"Model '{args.model}' loaded successfully on {next(model.parameters()).device}.", flush=True)
     print(f"Starting Hot-Loaded STT Daemon on http://127.0.0.1:{args.port}/transcribe")
     
     socketserver.TCPServer.allow_reuse_address = True
