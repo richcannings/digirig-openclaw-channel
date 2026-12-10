@@ -1,4 +1,5 @@
-import { createReplyPrefixOptions } from "openclaw/plugin-sdk/channel-reply-pipeline";
+// channel-outbound since OpenClaw 2026.12 (channel-reply-pipeline was removed); 2026.9.6 exports it there too.
+import { createReplyPrefixOptions } from "openclaw/plugin-sdk/channel-outbound";
 
 // The ham-radio prompt rides in GroupSystemPrompt (OpenClaw's per-turn extra
 // system prompt) rather than in BodyForAgent: the body is persisted to the
